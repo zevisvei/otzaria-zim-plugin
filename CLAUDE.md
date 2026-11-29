@@ -123,7 +123,7 @@ plugin.boot (Otzaria SDK)
 
 `<iframe sandbox="allow-same-origin allow-popups">` — בלי `allow-scripts`, JS לא יכול לרוץ. עדיין נדרש `allow-same-origin` כדי שנוכל לגשת ל-`contentDocument` של ה-iframe ולקבל קליקים.
 
-`blobCache` הוא `Map<zimPath, blobUrl>` שמתאפס ב-`loadArchive` חדש (`URL.revokeObjectURL` על כל אחד).
+מטמון ה-Blob URLs (`blobEntries`) מוגבל בבייטים (LRU, 96MB); משאבי הדף המוצג (וה-CSS שלהם ותלויותיו) מוגנים מפינוי, בקשות מקבילות לאותו משאב חולקות Promise אחד (`blobInflight`), והמטמון מתאפס ב-`startArchive` חדש. כל ניווט מקבל `navSeq` ורק הניווט האחרון רשאי לעדכן DOM/היסטוריה/מיקום (`beginNav`/`isCurrentNav`). קריאות ה-RPC רשומות ב-`pendingCalls` ונדחות מיד ב-`disposeWorker`. מטמון גושי ה-Range ב-Worker הוא LRU מוגבל (`self.__zimChunkBudget`, ברירת מחדל 32 גושי 1MiB). בדיקות: `node tools/test-lazyfile.js`.
 
 ---
 

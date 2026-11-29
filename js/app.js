@@ -373,8 +373,20 @@
   let currentArchiveObj = null;        // {file|url,size} of the loaded archive — for raw header reads (e.g. _mp)
   let currentArticlePath = null;       // path of the article currently shown
   let currentArticleTitle = null;      // <title> of the article currently shown (for bookmarks/history)
-  const blobCache = new Map();         // path -> blob URL  (cleared on archive change)
+  // Blob URL cache (media + processed CSS). Keyed by kind+path; cleared on
+  // archive change. Bounded by bytes (LRU); resources used by the page being
+  // shown (or still being rendered) are protected from eviction, and so are the
+  // dependencies of a protected stylesheet. Concurrent requests for the same
+  // key share one in-flight promise.
+  const BLOB_BUDGET = 96 * 1048576;
+  const blobEntries = new Map();       // key -> { url, size, deps:Set<key> }  (Map order = LRU order)
+  const blobInflight = new Map();      // key -> Promise<string|null>
+  let blobBytes = 0;
+  let blobGen = 0;                     // bumped when the cache is cleared (archive change)
+  let pinnedKeys = new Set();          // keys used by the page currently shown
+  const activeCollectors = new Set();  // keys used by renders still in progress
   let suggestSeq = 0;                  // for racing suggest requests
+  let navSeq = 0;                      // navigation generation: only the latest navigation may render/commit
   let workerBlobUrl = null;            // cached blob URL for the worker script
   let wasmBinary = null;               // cached Uint8Array of the .wasm binary
 
@@ -422,7 +434,7 @@
     const needle = 'Module={};Module["onRuntimeInitialized"]=';
     const patch  = 'Module={wasmBinary:self.__libzimWasmBinary,locateFile:function(p){return p;}};Module["onRuntimeInitialized"]=';
     if (js.indexOf(needle) === -1) {
-      console.warn('[ZIM] could not patch libzim-wasm.js init handler — load may fail');
+      throw new Error('libzim-wasm.js: init-handler patch point not found (needle mismatch) — rebuild assets / update needle');
     } else {
       js = js.replace(needle, patch);
     }
@@ -494,30 +506,61 @@
 
   function debounce(fn, ms) {
     let t = null;
-    return function () {
+    const d = function () {
       const args = arguments;
       const ctx = this;
       clearTimeout(t);
-      t = setTimeout(() => fn.apply(ctx, args), ms);
+      t = setTimeout(() => { t = null; fn.apply(ctx, args); }, ms);
     };
+    d.cancel = function () { clearTimeout(t); t = null; };
+    return d;
   }
 
   // -----------------------------------------------------------------------
   // Worker RPC — uses MessageChannel as required by libzim-wasm.js
   // -----------------------------------------------------------------------
+  // Every in-flight RPC is registered here so that tearing the worker down
+  // (reset / replace / fatal error) rejects them immediately instead of
+  // leaving promises hanging until their timeout.
+  const pendingCalls = new Set();      // { w, reject, cleanup }
+
+  function rejectPendingFor(w, reason) {
+    Array.from(pendingCalls).forEach((c) => {
+      if (!w || c.w === w) { c.cleanup(); c.reject(new Error(reason || 'Worker closed')); }
+    });
+  }
+
+  // Terminate a worker (default: the current one) and fail its pending calls.
+  // A stale caller holding an old worker never touches a newer one.
+  function disposeWorker(w, reason) {
+    w = w || worker;
+    if (!w) return;
+    rejectPendingFor(w, reason || 'Worker closed');
+    try { w.terminate(); } catch (_) { /* ignore */ }
+    if (worker === w) { worker = null; workerReady = false; }
+  }
+
   function workerCall(payload, transfer) {
+    const w = worker;                  // bind to the session's worker now; it may be replaced later
     return new Promise((resolve, reject) => {
-      if (!worker) { reject(new Error('Worker not initialized')); return; }
+      if (!w) { reject(new Error('Worker not initialized')); return; }
       const ch = new MessageChannel();
       const isInit = payload && payload.action === 'init';
       const timeoutMs = isInit ? 180000 : 60000;
-      const timeout = setTimeout(() => {
-        try { ch.port1.close(); } catch (_) { /* ignore */ }
+      let timeout = null;
+      const entry = { w: w, reject: reject, cleanup: null };
+      entry.cleanup = () => {
+        if (timeout) clearTimeout(timeout);
+        pendingCalls.delete(entry);
+        try { ch.port1.onmessage = null; ch.port1.close(); } catch (_) { /* ignore */ }
+      };
+      pendingCalls.add(entry);
+      timeout = setTimeout(() => {
+        entry.cleanup();
         reject(new Error('Worker call timed out: ' + payload.action));
       }, timeoutMs);
       ch.port1.onmessage = (e) => {
-        clearTimeout(timeout);
-        try { ch.port1.close(); } catch (_) { /* ignore */ }
+        entry.cleanup();
         // The worker reports recoverable failures as { __workerError } instead
         // of throwing (which would surface as an uncaught worker error).
         if (e.data && e.data.__workerError) {
@@ -527,9 +570,9 @@
         }
       };
       try {
-        worker.postMessage(payload, transfer ? transfer.concat([ch.port2]) : [ch.port2]);
+        w.postMessage(payload, transfer ? transfer.concat([ch.port2]) : [ch.port2]);
       } catch (err) {
-        clearTimeout(timeout);
+        entry.cleanup();
         reject(err);
       }
     });
@@ -555,7 +598,13 @@
   //                      (createLazyFile) with a known size → opens instantly,
   //                      nothing is downloaded up front. (preferred)
   //   opts.file        — a File object handed to WORKERFS (fallback).
+  let loadOkSeq = 0;   // loadSeq value of the last load that completed successfully
   async function startArchive(opts) {
+    const mine = loadSeq + 1;          // _startArchive does ++loadSeq synchronously
+    await _startArchive(opts);
+    return loadOkSeq === mine && mine === loadSeq;
+  }
+  async function _startArchive(opts) {
     const displayName = opts.name || (opts.file && opts.file.name) || 'archive.zim';
     const mySeq = ++loadSeq;
 
@@ -595,14 +644,12 @@
 
     setStatus('טוען ארכיון…', true);
 
-    // Tear down previous worker
-    if (worker) {
-      try { worker.terminate(); } catch (_) { /* ignore */ }
-      worker = null;
-      workerReady = false;
-    }
-    blobCache.forEach((url) => { try { URL.revokeObjectURL(url); } catch (_) {} });
-    blobCache.clear();
+    // Tear down previous session (worker + pending RPCs + cached resources)
+    disposeWorker(worker, 'Archive replaced');
+    clearBlobCache();
+    releaseArticleState();
+    suggestSeq++; navSeq++;
+    snippetsSupported = null;
     currentArticlePath = null;
     currentArticleTitle = null;
     navHistory = []; navIndex = -1; updateNavButtons();
@@ -618,13 +665,16 @@
     } catch (err) {
       if (mySeq !== loadSeq) return;
       notifyError('לא ניתן ליצור Web Worker: ' + err.message);
-      return;
+      return null;
     }
 
     w.onerror = (e) => {
+      // A fatal error of THIS worker: fail its pending calls right away. A
+      // stale worker's error never touches a newer session.
+      disposeWorker(w, 'Worker error: ' + ((e && e.message) || 'unknown'));
       if (mySeq !== loadSeq) return;
       console.error('[ZIM worker error]', e);
-      notifyError('שגיאה ב-Worker: ' + (e.message || 'לא ידועה'));
+      notifyError('שגיאה ב-Worker: ' + ((e && e.message) || 'לא ידועה'));
     };
 
     try {
@@ -649,11 +699,11 @@
           let fb = null;
           try {
             const r = await fetch(opts.url, { cache: 'no-store' });
-            if (mySeq !== loadSeq) { try { w.terminate(); } catch (_) {} return; }
+            if (mySeq !== loadSeq) { disposeWorker(w, 'Load superseded'); return; }
             if (!r.ok && r.status !== 200 && r.status !== 206) throw new Error('HTTP ' + r.status);
             fb = await r.blob();
           } catch (_e) { fb = null; }
-          if (mySeq !== loadSeq) { try { w.terminate(); } catch (_) {} return; }
+          if (mySeq !== loadSeq) { disposeWorker(w, 'Load superseded'); return; }
           if (fb) {
             let f;
             try { f = new File([fb], displayName); }
@@ -678,8 +728,7 @@
 
       setStatus('טוען ארכיון…', true);
       const initResp = await workerCall(initPayload, initTransfer);
-      if (mySeq !== loadSeq) { try { w.terminate(); } catch (_) {} return; }
-      console.log('[ZIM] worker init:', initResp);
+      if (mySeq !== loadSeq) { disposeWorker(w, 'Load superseded'); return; }
       workerReady = true;
       currentArchiveName = displayName;
       els.archiveName.textContent = displayName;
@@ -707,6 +756,7 @@
       if (activeToken) Otz.call('storage.set', { key: ACTIVE_KEY, value: activeToken }).catch(() => {});
       updateArchiveSelect();
 
+      loadOkSeq = mySeq;
       await openInitialEntry(activeToken);
       if (mySeq !== loadSeq) return;
       // If a search term is still active after switching archives, refresh the
@@ -716,8 +766,7 @@
       if (mySeq !== loadSeq) return;             // stale error from a cancelled load
       console.error(err);
       notifyError('טעינת ארכיון נכשלה: ' + (err && err.message ? err.message : err));
-      worker = null;
-      workerReady = false;
+      disposeWorker(w, 'Archive load failed');
     }
   }
 
@@ -908,6 +957,7 @@
   // -----------------------------------------------------------------------
   let navHistory = [];        // [{ path, highlight }]
   let navIndex = -1;
+  const NAV_HISTORY_MAX = 200;      // back/forward entries kept (oldest dropped first)
   let navigatingHistory = false;   // true while a back/forward navigation is in flight
 
   function updateNavButtons() {
@@ -920,6 +970,7 @@
     if (navIndex >= 0 && navHistory[navIndex] && navHistory[navIndex].path === path) return;
     navHistory = navHistory.slice(0, navIndex + 1);
     navHistory.push({ path: path, highlight: highlight || '' });
+    if (navHistory.length > NAV_HISTORY_MAX) navHistory.splice(0, navHistory.length - NAV_HISTORY_MAX);
     navIndex = navHistory.length - 1;
     updateNavButtons();
   }
@@ -949,9 +1000,14 @@
     } catch (_) { /* keep default */ }
   }
 
+  // Burst of +/- clicks → a single write of the final value.
+  const persistFontScale = debounce(function () {
+    Otz.call('storage.set', { key: FONT_KEY, value: String(fontScale) }).catch(() => {});
+  }, 400);
+
   function setFontScale(n) {
     fontScale = Math.max(FONT_MIN, Math.min(FONT_MAX, n));
-    Otz.call('storage.set', { key: FONT_KEY, value: String(fontScale) }).catch(() => {});
+    persistFontScale();
     try {
       const idoc = els.iframe.contentDocument;
       if (idoc && idoc.documentElement) idoc.documentElement.style.fontSize = fontScale + '%';
@@ -961,9 +1017,10 @@
   // Tear everything down and return to the initial welcome screen.
   function resetToWelcome() {
     cancelActiveLoad();   // abort any in-flight load so it can't repaint the UI
-    if (worker) { try { worker.terminate(); } catch (_) {} worker = null; workerReady = false; }
-    blobCache.forEach((u) => { try { URL.revokeObjectURL(u); } catch (_) {} });
-    blobCache.clear();
+    disposeWorker(worker, 'Reset');
+    clearBlobCache();
+    releaseArticleState();
+    suggestSeq++; navSeq++;
     currentArticlePath = null;
     currentArticleTitle = null;
     currentArchiveName = null;
@@ -1011,13 +1068,16 @@
   }
 
   // Remember / restore the last article per archive.
+  const lastSavedPos = new Map();   // token -> last path written (skip identical writes)
   function savePosition(path) {
-    if (activeToken && path) {
+    if (activeToken && path && lastSavedPos.get(activeToken) !== path) {
+      lastSavedPos.set(activeToken, path);
       Otz.call('storage.set', { key: POS_PREFIX + activeToken, value: path }).catch(() => {});
     }
   }
 
   async function openInitialEntry(token) {
+    const tok = beginNav();
     if (token) {
       try {
         const g = await Otz.call('storage.get', { key: POS_PREFIX + token });
@@ -1026,21 +1086,22 @@
           // Verify the saved article still exists and is HTML before rendering;
           // otherwise fall back to the archive's main page.
           const resp = await fetchEntry(path, true);
+          if (!isCurrentNav(tok)) return;
           if (resp && resp.content && resp.content.length && /html/i.test(resp.mimetype || '')) {
-            await renderArticle(path, resp);
+            await renderArticle(path, resp, undefined, tok);
             return;
           }
         }
       } catch (_) { /* fall through to main page */ }
     }
-    tryOpenMainPage();
+    if (!isCurrentNav(tok)) return;
+    await tryOpenMainPage();
   }
 
   async function resolveAndStart(token) {
     const r = await Otz.call('fs.resolveFileUrl', { token: token });
     if (r && r.success && r.data && r.data.url) {
-      await startArchive({ url: r.data.url, name: r.data.name, token: token, size: r.data.size });
-      return true;
+      return await startArchive({ url: r.data.url, name: r.data.name, token: token, size: r.data.size });
     }
     return false;
   }
@@ -1107,6 +1168,7 @@
 
   async function tryOpenMainPage() {
     if (!workerReady) return;            // guard: no archive loaded yet
+    const tok = beginNav();
     // ZIM main page path varies. Try a few common candidates.
     const candidates = [
       'mainPage', 'index', 'index.html',
@@ -1121,21 +1183,24 @@
     if (currentArchiveObj) {
       try {
         const mp = await _mp(currentArchiveObj);
+        if (!isCurrentNav(tok)) return;
         if (mp) candidates.unshift(mp.url, mp.ns + '/' + mp.url);
       } catch (_) { /* unsupported/failed → rely on the guesses */ }
     }
     for (const path of candidates) {
       try {
         const resp = await workerCall({ action: 'getEntryByPath', path: path, follow: true });
+        if (!isCurrentNav(tok)) return;
         if (resp && resp.content && resp.content.length && resp.mimetype && /html/i.test(resp.mimetype)) {
-          await renderArticle(path, resp);
+          await renderArticle(path, resp, undefined, tok);
           return;
         }
-      } catch (_) { /* keep trying */ }
+      } catch (_) { if (!isCurrentNav(tok)) return; /* keep trying */ }
     }
     // Fallback — first suggestion (empty doesn't usually work, try common letter)
     try {
       const r = await workerCall({ action: 'suggest', text: 'a', numResults: 1 });
+      if (!isCurrentNav(tok)) return;
       if (r && r.suggestions && r.suggestions[0]) {
         await openByPath(r.suggestions[0].path);
         return;
@@ -1191,10 +1256,24 @@
   }
 
   // One full-text search against libzim (snippets if available).
+  // snippetsSupported: null = unknown, true/false = remembered per archive session,
+  // so an engine without searchWithSnippets is probed once, not on every keystroke.
+  let snippetsSupported = null;
   async function libzimSearch(q, numResults) {
-    let r;
-    try { r = await workerCall({ action: 'searchWithSnippets', text: q, numResults: numResults }); }
-    catch (_) { r = await workerCall({ action: 'search', text: q, numResults: numResults }); }
+    let r = null;
+    if (snippetsSupported !== false) {
+      try {
+        r = await workerCall({ action: 'searchWithSnippets', text: q, numResults: numResults });
+        snippetsSupported = true;
+        // A worker-side failure is reported as results:[] + error: treat it as
+        // a failure of the snippet path (try plain search), not as "0 results".
+        if (r && r.error && !(r.results && r.results.length)) r = null;
+      } catch (err) {
+        if (err && /action_unavailable/.test(err.message || '')) snippetsSupported = false;
+        r = null;
+      }
+    }
+    if (!r) r = await workerCall({ action: 'search', text: q, numResults: numResults });
     return (r && r.results) || [];
   }
   // Smart full-text: finalize word endings; if nothing found, try an acronym
@@ -1233,16 +1312,17 @@
       return;
     }
     const seq = ++suggestSeq;
+    const gen = loadSeq;
     try {
       if (searchInContent) {
         // Full-text: matches inside article content (with snippets).
         const results = await smartSearch(text, 40);
-        if (seq !== suggestSeq) return; // stale
-        renderSearchResults(results, text);
+        if (seq !== suggestSeq || gen !== loadSeq) return; // stale
+        renderSearchResults(results, text, seq);
       } else {
         // Titles only (fast suggestions on entry titles).
         const items = await smartSuggest(text, 25);
-        if (seq !== suggestSeq) return; // stale
+        if (seq !== suggestSeq || gen !== loadSeq) return; // stale
         renderSuggestions(items);
       }
     } catch (err) {
@@ -1289,9 +1369,10 @@
 
   // Build a ~3-line context excerpt (before / match / after) straight from the
   // article text — used when libzim doesn't supply a snippet for a result.
-  async function buildContextSnippet(path, query) {
+  async function buildContextSnippet(path, query, isStale) {
     try {
       const resp = await fetchEntry(path, true);
+      if (isStale && isStale()) return null;
       if (!resp || !resp.content || !resp.content.length) return null;
       const html = new TextDecoder('utf-8').decode(resp.content);
       const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -1307,7 +1388,7 @@
       }
       const terms = query.split(/\s+/).map((t) => normHeb(t)).filter((t) => t.length >= 2);
       let nIdx = -1, term = '';
-      for (const q of terms) { const ms = wordMatches(norm, q); if (ms.length) { nIdx = ms[0]; term = q; break; } }
+      for (const q of terms) { const m0 = wordMatches(norm, q, 1); if (m0.length) { nIdx = m0[0]; term = q; break; } }
       let oStart, oEnd;
       const matched = nIdx >= 0;
       if (matched) {
@@ -1330,8 +1411,11 @@
   }
 
   // Render full-text results (title + a 3-line content excerpt) into the panel.
-  function renderSearchResults(results, query) {
+  function renderSearchResults(results, query, seq) {
     query = (query || (els.searchBox && els.searchBox.value) || '').trim();
+    if (seq === undefined) seq = suggestSeq;
+    const gen = loadSeq;
+    const isStale = () => seq !== suggestSeq || gen !== loadSeq;
     els.suggestions.innerHTML = '';
     setPanel('תוצאות', true);
     setResultsMode(true);
@@ -1342,7 +1426,26 @@
       els.suggestions.appendChild(empty);
       return;
     }
-    const RICH = 10;   // build a full 3-line context excerpt for the top results
+    // A libzim snippet is shown as-is (no extra page read). A 3-line context
+    // excerpt is built only for the top results that came WITHOUT a snippet,
+    // through a small bounded queue that stops as soon as the query/panel/
+    // archive changes.
+    const RICH = 10;
+    const MAX_PARALLEL = 2;
+    const queue = [];
+    let running = 0;
+    const pump = () => {
+      while (running < MAX_PARALLEL && queue.length) {
+        if (isStale()) { queue.length = 0; return; }
+        const job = queue.shift();
+        if (!job.sn.isConnected) continue;       // card already gone from the DOM
+        running++;
+        buildContextSnippet(job.it.path, query, isStale).then((h) => {
+          if (isStale()) return;
+          if (h) job.sn.innerHTML = h; else job.sn.remove();
+        }).catch(() => { job.sn.remove(); }).then(() => { running--; pump(); });
+      }
+    };
     results.forEach((it, idx) => {
       const div = document.createElement('div');
       div.className = 'suggestion';
@@ -1350,25 +1453,19 @@
       title.textContent = it.title || it.path;
       div.appendChild(title);
 
-      const willBuild = !!(query && idx < RICH);
+      const willBuild = !!(query && idx < RICH && !it.snippet);
       const sn = document.createElement('div');
       sn.className = 'snippet';
       if (it.snippet) sn.innerHTML = it.snippet;      // libzim snippet (already <b>-escaped)
       else if (willBuild) sn.textContent = '…';        // placeholder until context builds
       if (it.snippet || willBuild) div.appendChild(sn);
 
-      // Try to enrich the top results with a 3-line context, but NEVER drop a
-      // working libzim snippet if the fetch fails.
-      if (willBuild) {
-        buildContextSnippet(it.path, query).then((h) => {
-          if (h) sn.innerHTML = h;
-          else if (!it.snippet) sn.remove();
-        }).catch(() => { if (!it.snippet) sn.remove(); });
-      }
+      if (willBuild) queue.push({ it: it, sn: sn });
 
       div.addEventListener('click', () => openByPath(it.path, els.searchBox.value.trim()));
       els.suggestions.appendChild(div);
     });
+    pump();
   }
 
   // Collect the current article's headings (shared helper).
@@ -1421,6 +1518,7 @@
   // -----------------------------------------------------------------------
   async function runFullTextSearch() {
     if (!workerReady) return;
+    onSuggestInput.cancel();            // Enter/button supersedes a pending debounced search
     const text = els.searchBox.value.trim();
     if (!text) return;
     // An explicit search implies the user wants in-content results — reflect
@@ -1428,14 +1526,16 @@
     if (!searchInContent) { searchInContent = true; updateScopeBtn(); }
     setStatus('מחפש: ' + text, true);
     const seq = ++suggestSeq;
+    const gen = loadSeq;
     try {
       const results = await smartSearch(text, 50);
-      if (seq !== suggestSeq) return;   // a newer query superseded this one
-      renderSearchResults(results, text);
+      if (seq !== suggestSeq || gen !== loadSeq) return;   // a newer query / archive superseded this one
+      renderSearchResults(results, text, seq);
       setStatus(results.length
         ? (results.length + ' תוצאות עבור: ' + text)
         : ('לא נמצאו תוצאות עבור: ' + text), false);
     } catch (err) {
+      if (seq !== suggestSeq || gen !== loadSeq) return;
       notifyError('חיפוש נכשל: ' + err.message);
     }
   }
@@ -1447,19 +1547,107 @@
     return workerCall({ action: 'getEntryByPath', path: path, follow: follow !== false });
   }
 
-  async function getBlobUrl(path, mimetype) {
-    if (blobCache.has(path)) return blobCache.get(path);
-    try {
-      const resp = await fetchEntry(path, true);
-      if (!resp || !resp.content || !resp.content.length) return null;
-      const blob = new Blob([resp.content], { type: resp.mimetype || mimetype || 'application/octet-stream' });
-      const url = URL.createObjectURL(blob);
-      blobCache.set(path, url);
-      return url;
-    } catch (err) {
-      console.warn('Failed to load resource', path, err);
-      return null;
+  // ----- navigation tokens: only the latest navigation of the current archive may render/commit -----
+  function beginNav() { return { nav: ++navSeq, gen: loadSeq }; }
+  function isCurrentNav(t) { return !!t && t.nav === navSeq && t.gen === loadSeq; }
+
+  // Drop everything that keeps the previously shown document alive.
+  function releaseArticleState() {
+    tocHeadings = [];
+    hlSpans = []; hlIndex = 0;
+    try { els.iframe.onload = null; } catch (_) {}
+    try { els.iframe.srcdoc = ''; } catch (_) {}
+    pinnedKeys = new Set();
+  }
+
+  // ----- Blob URL cache -----
+  function revokeUrl(u) { try { URL.revokeObjectURL(u); } catch (_) { /* ignore */ } }
+
+  function clearBlobCache() {
+    blobGen++;
+    blobEntries.forEach((e) => revokeUrl(e.url));
+    blobEntries.clear();
+    blobInflight.clear();
+    blobBytes = 0;
+    pinnedKeys = new Set();
+    activeCollectors.clear();
+  }
+
+  function touchBlob(key) {
+    const e = blobEntries.get(key);
+    if (e) { blobEntries.delete(key); blobEntries.set(key, e); }   // move to MRU end
+    return e;
+  }
+
+  function removeBlob(key) {
+    const e = blobEntries.get(key);
+    if (!e) return;
+    revokeUrl(e.url);
+    blobEntries.delete(key);
+    blobBytes -= e.size;
+  }
+
+  function protectedBlobKeys() {
+    const keep = new Set();
+    const add = (k) => {
+      if (keep.has(k)) return;
+      keep.add(k);
+      const e = blobEntries.get(k);
+      if (e) e.deps.forEach(add);          // a protected stylesheet protects its dependencies
+    };
+    pinnedKeys.forEach(add);
+    activeCollectors.forEach((c) => c.forEach(add));
+    return keep;
+  }
+
+  function evictBlobs() {
+    if (blobBytes <= BLOB_BUDGET) return;
+    const keep = protectedBlobKeys();
+    for (const key of Array.from(blobEntries.keys())) {
+      if (blobBytes <= BLOB_BUDGET) break;
+      if (keep.has(key) || !blobEntries.has(key)) continue;
+      removeBlob(key);
+      // A cached (unprotected) stylesheet that embeds the evicted URL must go too.
+      blobEntries.forEach((e, k) => { if (e.deps.has(key) && !keep.has(k)) removeBlob(k); });
     }
+  }
+
+  function storeBlob(key, blob, deps) {
+    const url = URL.createObjectURL(blob);
+    blobEntries.set(key, { url: url, size: blob.size, deps: deps || new Set() });
+    blobBytes += blob.size;
+    evictBlobs();
+    return url;
+  }
+
+  // Concurrent callers for the same resource share one read + one Blob URL.
+  // `coll` (optional) collects the keys the calling page depends on, so they
+  // are protected from eviction while that page is shown.
+  function getBlobUrl(path, mimetype, coll) {
+    const key = 'r:' + path;
+    if (coll) coll.add(key);
+    const hit = touchBlob(key);
+    if (hit) return Promise.resolve(hit.url);
+    const running = blobInflight.get(key);
+    if (running) return running;
+    const gen = blobGen;
+    let p = null;
+    p = (async () => {
+      try {
+        const resp = await fetchEntry(path, true);
+        if (gen !== blobGen) return null;             // archive changed meanwhile: never create a URL
+        if (!resp || !resp.content || !resp.content.length) return null;
+        const blob = new Blob([resp.content], { type: resp.mimetype || mimetype || 'application/octet-stream' });
+        return storeBlob(key, blob, null);
+      } catch (err) {
+        console.warn('Failed to load resource', path, err);
+        return null;
+      } finally {
+        if (blobInflight.get(key) === p) blobInflight.delete(key);
+      }
+    })();
+    blobInflight.set(key, p);
+    return p;
   }
 
   function resolvePath(href, basePath) {
@@ -1483,9 +1671,11 @@
   // -----------------------------------------------------------------------
   async function openByPath(path, highlight) {
     if (!workerReady) return;
+    const tok = beginNav();
     setStatus('טוען: ' + path, true);
     try {
       let resp = await fetchEntry(path, true);
+      if (!isCurrentNav(tok)) return;
       // MediaWiki treats "_" and " " as interchangeable in titles, but a
       // static ZIM only stores one literal form — a link authored with the
       // other form (or a path saved from one source, re-opened via another)
@@ -1496,6 +1686,7 @@
         if (swapped !== path) {
           try {
             const alt = await fetchEntry(swapped, true);
+            if (!isCurrentNav(tok)) return;
             if (alt && alt.content && alt.content.length) { resp = alt; path = swapped; }
           } catch (_) { /* keep the original failure */ }
         }
@@ -1515,8 +1706,9 @@
         setStatus('הורד: ' + path, false);
         return;
       }
-      await renderArticle(path, resp, highlight);
+      await renderArticle(path, resp, highlight, tok);
     } catch (err) {
+      if (!isCurrentNav(tok)) return;
       notifyError('פתיחת ערך נכשלה: ' + err.message);
     }
   }
@@ -1556,7 +1748,7 @@
   // the query "דבר". Returns start indices (in the folded string).
   function _isWordChar(c) { return !!c && /[א-תa-z0-9]/.test(c); }
   const _PREFIX_LETTERS = { 'ה': 1, 'ו': 1, 'ב': 1, 'כ': 1, 'ל': 1, 'מ': 1, 'ש': 1, 'ד': 1 };
-  function wordMatches(norm, q) {
+  function wordMatches(norm, q, limit) {
     const out = [];
     if (!q) return out;
     let from = 0, i;
@@ -1565,7 +1757,7 @@
       const after = norm[i + q.length];
       const startOk = !_isWordChar(before) || _PREFIX_LETTERS[before] === 1;
       const endOk = !_isWordChar(after);
-      if (startOk && endOk) out.push(i);
+      if (startOk && endOk) { out.push(i); if (limit && out.length >= limit) break; }
       from = i + 1;
     }
     return out;
@@ -1691,8 +1883,10 @@
   }
   function focusMatch(i) {
     if (!hlSpans.length) return;
+    const prev = hlSpans[hlIndex];
     hlIndex = (i + hlSpans.length) % hlSpans.length;
-    hlSpans.forEach((s, k) => { s.className = (k === hlIndex) ? 'zim-hl zim-hl-current' : 'zim-hl'; });
+    if (prev && prev.className !== 'zim-hl') prev.className = 'zim-hl';   // only the previous + new marks change
+    hlSpans[hlIndex].className = 'zim-hl zim-hl-current';
     const el = hlSpans[hlIndex];
     if (el && el.scrollIntoView) {
       try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
@@ -1713,15 +1907,19 @@
     try { highlightInIframe(''); } catch (_) {}   // unwrap marks + hide the bar
   }
 
-  async function renderArticle(path, resp, highlight) {
-    currentArticlePath = path;
-    savePosition(path);
-    pushHistory(path, highlight);
+  async function renderArticle(path, resp, highlight, tok) {
+    tok = tok || beginNav();
+    if (!isCurrentNav(tok)) return;
+    const coll = new Set();
+    activeCollectors.add(coll);
+    try { await _renderArticle(path, resp, highlight, tok, coll); }
+    finally { activeCollectors.delete(coll); }
+  }
+
+  async function _renderArticle(path, resp, highlight, tok, coll) {
     const html = new TextDecoder('utf-8').decode(resp.content);
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    currentArticleTitle = (doc.title || '').trim() || path;
-    updateBookmarkBtn();
-    addRecent(path, currentArticleTitle);
+    const articleTitle = (doc.title || '').trim() || path;
 
     // Strip scripts entirely (security)
     doc.querySelectorAll('script').forEach((el) => el.remove());
@@ -1762,7 +1960,7 @@
       const src = el.getAttribute('src');
       const resolved = resolvePath(src, path);
       if (!resolved) return;
-      tasks.push(getBlobUrl(resolved).then((u) => { if (u) el.setAttribute('src', u); else el.removeAttribute('src'); }));
+      tasks.push(getBlobUrl(resolved, undefined, coll).then((u) => { if (u) el.setAttribute('src', u); else el.removeAttribute('src'); }));
     });
 
     // srcset (just take first URL)
@@ -1775,7 +1973,7 @@
       const href = el.getAttribute('href');
       const resolved = resolvePath(href, path);
       if (!resolved) { el.remove(); return; }
-      tasks.push(loadStyleSheet(resolved).then((u) => {
+      tasks.push(loadStyleSheet(resolved, coll).then((u) => {
         if (u) el.setAttribute('href', u);
         else el.remove();
       }));
@@ -1815,6 +2013,18 @@
     });
 
     await Promise.all(tasks);
+
+    // Commit point: a newer navigation / archive change since we started means
+    // this page must not touch the DOM, history, recents or saved position.
+    if (!isCurrentNav(tok)) return;
+    pinnedKeys = coll;
+    currentArticlePath = path;
+    currentArticleTitle = articleTitle;
+    savePosition(path);
+    pushHistory(path, highlight);
+    updateBookmarkBtn();
+    addRecent(path, currentArticleTitle);
+    evictBlobs();
 
     const finalHtml = '<!DOCTYPE html>' + doc.documentElement.outerHTML;
 
@@ -1870,42 +2080,61 @@
     setStatus(path, false);
   }
 
-  async function loadStyleSheet(path) {
-    if (blobCache.has(path)) return blobCache.get(path);
-    try {
-      const resp = await fetchEntry(path, true);
-      if (!resp || !resp.content || !resp.content.length) return null;
-      let cssText = new TextDecoder('utf-8').decode(resp.content);
+  // Processed CSS is cached under its own key (kind "c:"), separate from raw
+  // resources, and remembers which Blob URLs it embeds (deps).
+  function loadStyleSheet(path, coll) {
+    const key = 'c:' + path;
+    if (coll) coll.add(key);
+    const hit = touchBlob(key);
+    if (hit) return Promise.resolve(hit.url);
+    const running = blobInflight.get(key);
+    if (running) return running;
+    const gen = blobGen;
+    let p = null, depsRef = null;
+    p = (async () => {
+      try {
+        const resp = await fetchEntry(path, true);
+        if (gen !== blobGen) return null;
+        if (!resp || !resp.content || !resp.content.length) return null;
+        let cssText = new TextDecoder('utf-8').decode(resp.content);
 
-      // Rewrite url(...) inside CSS — fetch and inline as data URLs (for small assets)
-      const urlRegex = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
-      const matches = [];
-      let m;
-      while ((m = urlRegex.exec(cssText)) !== null) {
-        matches.push({ full: m[0], raw: m[2] });
+        // Rewrite url(...) inside CSS to Blob URLs of the referenced entries.
+        const urlRegex = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
+        const matches = [];
+        let m;
+        while ((m = urlRegex.exec(cssText)) !== null) {
+          matches.push({ full: m[0], raw: m[2] });
+        }
+        const uniqueRefs = Array.from(new Set(matches.map((x) => x.raw)));
+        const replacements = new Map();
+        const deps = new Set();
+        activeCollectors.add(deps);                  // protect deps while the stylesheet is built
+        depsRef = deps;
+        await Promise.all(uniqueRefs.map(async (ref) => {
+          if (/^(data:|https?:|blob:)/i.test(ref)) { replacements.set(ref, ref); return; }
+          const resolved = resolvePath(ref, path);
+          if (!resolved) { replacements.set(ref, ref); return; }
+          const u = await getBlobUrl(resolved, undefined, deps);
+          replacements.set(ref, u || ref);
+        }));
+        if (gen !== blobGen) return null;
+        if (coll) deps.forEach((k) => coll.add(k));   // keep dependencies alive with the page
+        cssText = cssText.replace(urlRegex, (full, q, ref) => {
+          const r = replacements.get(ref);
+          return 'url("' + (r || ref) + '")';
+        });
+
+        return storeBlob(key, new Blob([cssText], { type: 'text/css' }), deps);
+      } catch (err) {
+        console.warn('CSS load failed', path, err);
+        return null;
+      } finally {
+        if (depsRef) activeCollectors.delete(depsRef);
+        if (blobInflight.get(key) === p) blobInflight.delete(key);
       }
-      const uniqueRefs = Array.from(new Set(matches.map((x) => x.raw)));
-      const replacements = new Map();
-      await Promise.all(uniqueRefs.map(async (ref) => {
-        if (/^(data:|https?:|blob:)/i.test(ref)) { replacements.set(ref, ref); return; }
-        const resolved = resolvePath(ref, path);
-        if (!resolved) { replacements.set(ref, ref); return; }
-        const u = await getBlobUrl(resolved);
-        replacements.set(ref, u || ref);
-      }));
-      cssText = cssText.replace(urlRegex, (full, q, ref) => {
-        const r = replacements.get(ref);
-        return 'url("' + (r || ref) + '")';
-      });
-
-      const blob = new Blob([cssText], { type: 'text/css' });
-      const url = URL.createObjectURL(blob);
-      blobCache.set(path, url);
-      return url;
-    } catch (err) {
-      console.warn('CSS load failed', path, err);
-      return null;
-    }
+    })();
+    blobInflight.set(key, p);
+    return p;
   }
 
   // -----------------------------------------------------------------------
@@ -1924,7 +2153,10 @@
     if (f) loadArchive(f);
   });
 
-  els.searchBox.addEventListener('input', onSuggestInput);
+  els.searchBox.addEventListener('input', () => {
+    suggestSeq++;                        // any edit/clear instantly invalidates older in-flight results
+    onSuggestInput();
+  });
   els.searchBox.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') {
       ev.preventDefault();
