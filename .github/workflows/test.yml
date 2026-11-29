@@ -17,5 +17,24 @@ jobs:
         run: |
           node --check js/app.js
           node --check js/libzim-wasm.js
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Syntax check (tests)
+        run: |
+          node --check tools/test-lazyfile.js
+          node --check tools/test-app.js
+          node --check tools/test-worker.js
+          node --check tools/test-assets.js
       - name: Lazy-file reader regression tests
         run: node tools/test-lazyfile.js
+      - name: Engine wrappers in sync with sources
+        run: node tools/test-assets.js
+      - name: Build a tiny test ZIM
+        run: |
+          pip install libzim
+          python tools/make-test-zim.py "$RUNNER_TEMP/t.zim"
+      - name: App logic tests (queue, cache, Range, hashing, ZIM probes)
+        run: node tools/test-app.js "$RUNNER_TEMP/t.zim"
+      - name: libzim worker tests (real WASM: handles, transfer, errors)
+        run: node tools/test-worker.js "$RUNNER_TEMP/t.zim"

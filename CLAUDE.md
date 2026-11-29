@@ -56,7 +56,8 @@ otzaria-zim-plugin/
 │   ├── libzim-wasm-source.js       ← נוצר ע"י wrap-assets.ps1 — עטוף כמחרוזת
 │   └── libzim-wasm-data.js         ← נוצר ע"י wrap-assets.ps1 — base64
 ├── tools/
-│   └── wrap-assets.ps1             ← עוטף את ה-.js וה-.wasm לקבצים שנטענים ב-<script>
+│   ├── wrap-assets.ps1             ← עוטף את ה-.js וה-.wasm לקבצים שנטענים ב-<script> (נכשל אם ה-needle חסר)
+│   ├── test-*.js, make-test-zim.py ← בדיקות רגרסיה (ראה §5)
 ├── build.ps1                       ← מריץ את wrap-assets.ps1 ואורז .otzplugin
 ├── README.md                       ← למשתמש קצה
 └── CLAUDE.md                       ← אתה כאן
@@ -123,7 +124,17 @@ plugin.boot (Otzaria SDK)
 
 `<iframe sandbox="allow-same-origin allow-popups">` — בלי `allow-scripts`, JS לא יכול לרוץ. עדיין נדרש `allow-same-origin` כדי שנוכל לגשת ל-`contentDocument` של ה-iframe ולקבל קליקים.
 
-מטמון ה-Blob URLs (`blobEntries`) מוגבל בבייטים (LRU, 96MB); משאבי הדף המוצג (וה-CSS שלהם ותלויותיו) מוגנים מפינוי, בקשות מקבילות לאותו משאב חולקות Promise אחד (`blobInflight`), והמטמון מתאפס ב-`startArchive` חדש. כל ניווט מקבל `navSeq` ורק הניווט האחרון רשאי לעדכן DOM/היסטוריה/מיקום (`beginNav`/`isCurrentNav`). קריאות ה-RPC רשומות ב-`pendingCalls` ונדחות מיד ב-`disposeWorker`. מטמון גושי ה-Range ב-Worker הוא LRU מוגבל (`self.__zimChunkBudget`, ברירת מחדל 32 גושי 1MiB). בדיקות: `node tools/test-lazyfile.js`.
+מטמון ה-Blob URLs (`blobEntries`) מוגבל בבייטים (LRU, 96MB); משאבי הדף המוצג (וה-CSS שלהם ותלויותיו) מוגנים מפינוי, בקשות מקבילות לאותו משאב חולקות Promise אחד (`blobInflight`), והמטמון מתאפס ב-`startArchive` חדש. כל ניווט מקבל `navSeq` ורק הניווט האחרון רשאי לעדכן DOM/היסטוריה/מיקום (`beginNav`/`isCurrentNav`). קריאות ה-RPC רשומות ב-`pendingCalls` ונדחות מיד ב-`disposeWorker`. מטמון גושי ה-Range ב-Worker הוא LRU מוגבל (`self.__zimChunkBudget`, ברירת מחדל 32 גושי 1MiB).
+
+**תור עבודה ל-Worker:** `workerCall(payload, transfer, {prio, stale, timeoutMs})` מכניס לתור עדיפויות (`PRIO.NAV` < `USER` < `PAGE` < `BG`), עד `MAX_INFLIGHT=2` הודעות בו-זמנית; `stale()` נבדק רגע לפני השליחה ועבודה מיושנת נזרקת (שגיאה עם `.stale=true`); תור הרקע מוגבל ל-64. בקשה משותפת (משאב/חיפוש זהים) מבוטלת רק אם כל הצורכים שלה התיישנו. כל ה-RPC נרשם ב-`pendingCalls`/`callQueue` ונדחה מיד ב-`disposeWorker`. `init` עוקף את התור. **שגיאת worker** (`onerror`) מפרקת את הסשן רק לפני סיום האתחול או בשגיאת abort; חריגה רגילה ב-worker תקין אינה סוגרת את הארכיון (ה-dispatcher מחזיר `__workerError` מובנה לכל action).
+
+**שחרור handles של Embind (libzim-wasm.js):** כל אובייקט שה-JS מקבל (Entry, Item, Blob, וקטורי search/suggest ואיבריהם, redirect entry) משוחרר ב-`finally` בסדר blob → item → entry אחרי ההעתקה. אומת על הבינארי עצמו: ללא `delete()` ה-heap של WASM גדל ~92KB לכל קריאה; איברי וקטור הם עותקים עצמאיים; entry/item עצמאיים זה מזה. תוכן הערך מועבר ב-`postMessage` כ-transferable (ה-buffer הוא עותק עצמאי, לעולם לא ה-heap של WASM).
+
+**רינדור מדורג:** `_renderArticle` ממתין רק ל-CSS; `img/video/audio/source/track` מסומנים ב-`data-zim-lazy` ונטענים ע"י ההורה (`setupLazyMedia`, IntersectionObserver עם שוליים של 800px) דרך תור העדיפויות; משאבי הדף המוצג מוצמדים (`pinnedKeys`). הדגשה בדף (`highlightInIframe`) רצה בפרוסות של ~12ms, ניתנת לביטול לפי דור, ומדווחת `1000+` כשהגיעה לתקרה; סריקת הכותרות נעשית פעם אחת למסמך.
+
+**פתיחה והאתחול:** `pickOpenModes` בוחר `file`/`lazy`/`full` (ראה README); בדיקות הקובץ (`_fp/_ck/_nm/_mp`) חולקות מטמון בלוקים זמני לטעינה אחת (`_bk`, נמחק אחרי ה-init) ו-SHA-256 עובר ל-WebCrypto כשקיים. שני קבצי המעטפת של המנוע נטענים לפי דרישה (`ensureWorkerBlobs`, Promise יחיד) — לשונית ללא ארכיון אינה טוענת אותם.
+
+**בדיקות** (רצות ב-CI, `.github/workflows/test.yml`): `node tools/test-lazyfile.js` (קורא ה-Range), `node tools/test-app.js [zim]` (תור, מטמון, Range, hash, עברית; Node vm עם DOM מדומה), `node tools/test-worker.js <zim>` (ה-WASM האמיתי: handles, transfer, שגיאות; ה-zim נבנה ע"י `tools/make-test-zim.py`), `node tools/test-assets.js` (המעטפות מסונכרנות עם המקורות).
 
 ---
 
@@ -334,7 +345,7 @@ Copy-Item path\to\kiwix-js\www\js\lib\libzim-wasm.wasm .\js\libzim-wasm.wasm
 const needle = 'Module={};Module["onRuntimeInitialized"]=';
 ```
 
-אם Emscripten שינה את הפלט שלו — ה-needle יזוז. תקבל אזהרה בקונסולה: `[ZIM] could not patch libzim-wasm.js init handler`. תצטרך לעדכן את ה-needle לפלט החדש.
+אם Emscripten שינה את הפלט שלו — ה-needle יזוז. **הבנייה תיכשל** (`wrap-assets.ps1` זורק שגיאה, וגם `tools/test-assets.js` ו-`ensureWorkerBlobs`), במקום פלאגין שנתקע ב-timeout. תצטרך לעדכן את ה-needle בשלושת המקומות לפלט החדש. אל תשכח לשמר בדיספצ'ר ב-`libzim-wasm.js` את שחרור ה-handles ואת ה-transfer (`tools/test-worker.js` יכשל אם הם נעלמו).
 
 ---
 
