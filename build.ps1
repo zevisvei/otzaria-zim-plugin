@@ -7,6 +7,7 @@ Set-Location $root
 # Refresh the wrapped JS/WASM assets every build so they stay in sync with
 # the upstream libzim-wasm.{js,wasm} files in this folder.
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\wrap-assets.ps1') | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'wrap-assets.ps1 failed - see message above' }
 
 $out = Join-Path $root 'kiwix-zim-reader.otzplugin'
 if (Test-Path $out) { Remove-Item $out -Force }

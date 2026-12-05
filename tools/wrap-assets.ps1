@@ -3,6 +3,11 @@
 $dir = (Resolve-Path (Join-Path $PSScriptRoot '..\js')).Path
 
 $jsText = [System.IO.File]::ReadAllText("$dir\libzim-wasm.js")
+
+# app.js patches the worker source at this exact text (ensureWorkerBlobs). If an upstream
+# update moves it, fail the BUILD here instead of shipping a plugin that times out at init.
+$needle = 'Module={};Module["onRuntimeInitialized"]='
+if (-not $jsText.Contains($needle)) { throw "libzim-wasm.js: init-handler needle not found - update the needle in app.js (ensureWorkerBlobs) and here" }
 $escaped = $jsText.Replace('\','\\').Replace('`','\`').Replace('${','\${')
 $wrap = 'self.__libzimWasmSource = ' + [char]96 + $escaped + [char]96 + ';'
 [System.IO.File]::WriteAllText("$dir\libzim-wasm-source.js", $wrap, [System.Text.UTF8Encoding]::new($false))
